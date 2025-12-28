@@ -4,12 +4,12 @@
     "allowed_variants": "traces/model_variants_proteus_noscaling",
     "model_allocation": "clipper",
     "static_allocation": "algorithms/clipper_solutions/clipper_highacc_optimized.txt",
-    "job_scheduling": "proposed",
+    "job_scheduling": "infaas",
     "batching": "aimd",
     "enable_failures": true,
     "fixed_seed": true,
     "seed": 10,
     "short_run": false,
     "log_to_file": true,
-    "log_path": "endtoend/clipper_highacc.csv"
+    "log_path": "endtoend/clipper_highacc-medium-normal_load.csv"
 }

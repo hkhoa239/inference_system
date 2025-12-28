@@ -215,6 +215,11 @@ class Simulator:
         self.slo_timeouts_per_executor = {'total': {}, 'succeeded': {}, 'timeouts': {},
                                           'late': {}}
         self.requests_per_executor = {}
+        
+        # Accuracy SLO tracking: when accuracy_seen < accuracy_required
+        self.accuracy_slo_violations = 0
+        self.accuracy_slo_violations_per_executor = {}
+        self.total_accuracy_checked = 0  # requests where accuracy requirement was checked
         self.aimd_stats = {'increased': 0, 'decreased': 0}
         self.batch_size_counters = self.initialize_batch_size_counters()
         self.ilp_stats = {'estimated_throughput': 0, 'estimated_effective_accuracy': 0,
@@ -314,6 +319,130 @@ class Simulator:
             raise SimulatorException(f'path not found: {filename}')
         return model_variants
 
+    def get_accuracy_levels_for_isi(self, isi_name):
+        ''' Returns a sorted list of unique accuracy levels available for a given ISI (model).
+        '''
+        accuracies = []
+        for (isi, variant) in self.model_variant_accuracies:
+            if isi == isi_name:
+                accuracies.append(self.model_variant_accuracies[(isi, variant)])
+        return sorted(list(set(accuracies)))
+
+    def pregenerate_accuracy_requirements(self, trace_path, output_path=None, distribution='proportional'):
+        ''' Pre-generates accuracy requirements for all requests in trace files and saves them.
+        This should be run once to generate the 4th column (accuracy) in trace files.
+        
+        Args:
+            trace_path: Path to the directory containing trace files
+            output_path: Path to save the modified trace files. If None, overwrites original files.
+            distribution: Distribution to use for generating accuracy requirements
+        '''
+        if output_path is None:
+            output_path = trace_path
+        
+        os.makedirs(output_path, exist_ok=True)
+        
+        trace_files = sorted(os.listdir(trace_path))
+        for file in trace_files:
+            filename = file.split('/')[-1]
+            if len(filename.split('.')) == 1:
+                # it is a directory
+                continue
+            isi_name, extension = filename.split('.')
+            if not extension == 'txt':
+                continue
+            
+            self.log.info(f'[Time: {self.clock}] Pre-generating accuracy for: {file}')
+            
+            input_filepath = os.path.join(trace_path, file)
+            output_filepath = os.path.join(output_path, file)
+            
+            lines_to_write = []
+            with open(input_filepath, mode='r') as readfile:
+                for line in readfile:
+                    line = line.rstrip('\n')
+                    if line.strip().startswith('#'):
+                        # Keep comment lines as is
+                        lines_to_write.append(line)
+                        continue
+                    
+                    fields = line.split(',')
+                    
+                    if len(fields) >= 4:
+                        # Accuracy already exists, keep as is
+                        lines_to_write.append(line)
+                    else:
+                        # Generate accuracy requirement and add as 4th column
+                        accuracy = self.generate_accuracy_requirement(isi_name, distribution=distribution)
+                        new_line = f'{line},{accuracy:.2f}'
+                        lines_to_write.append(new_line)
+            
+            # Write the updated trace file
+            with open(output_filepath, mode='w') as writefile:
+                for line in lines_to_write:
+                    writefile.write(line + '\n')
+            
+            self.log.info(f'[Time: {self.clock}] Saved accuracy-augmented trace to: {output_filepath}')
+        
+        print(f'Pre-generated accuracy requirements saved to: {output_path}')
+
+    def generate_accuracy_requirement(self, isi_name, distribution='uniform'):
+        ''' Generates an accuracy requirement for a request based on the model's
+        available variant accuracies.
+        
+        Args:
+            isi_name: The ISI (model) name for which to generate accuracy requirement
+            distribution: The distribution to sample from. Options:
+                - 'uniform': Equal probability for each accuracy level
+                - 'weighted_low': Higher probability for lower accuracy requirements
+                - 'weighted_high': Higher probability for higher accuracy requirements
+                
+        Returns:
+            float: The accuracy requirement for this request
+        '''
+        accuracy_levels = self.get_accuracy_levels_for_isi(isi_name)
+        
+        if len(accuracy_levels) == 0:
+            # No variants found, return default accuracy
+            return 100.0
+        
+        if distribution == 'uniform':
+            # Equal probability for each accuracy level
+            return random.choice(accuracy_levels)
+        
+        elif distribution == 'weighted_low':
+            # Higher probability for lower accuracy (easier to satisfy)
+            # Use inverse weights: lower accuracy gets higher weight
+            weights = [1.0 / (i + 1) for i in range(len(accuracy_levels))]
+            total_weight = sum(weights)
+            weights = [w / total_weight for w in weights]
+            return np.random.choice(accuracy_levels, p=weights)
+        
+        elif distribution == 'weighted_high':
+            # Higher probability for higher accuracy (harder to satisfy)
+            # Use linear weights: higher accuracy gets higher weight
+            weights = [(i + 1) for i in range(len(accuracy_levels))]
+            total_weight = sum(weights)
+            weights = [w / total_weight for w in weights]
+            return np.random.choice(accuracy_levels, p=weights)
+        
+        elif distribution == 'proportional':
+            # Probability proportional to the number of variants at each accuracy level
+            accuracy_counts = {}
+            for (isi, variant) in self.model_variant_accuracies:
+                if isi == isi_name:
+                    acc = self.model_variant_accuracies[(isi, variant)]
+                    accuracy_counts[acc] = accuracy_counts.get(acc, 0) + 1
+            
+            weights = [accuracy_counts[acc] for acc in accuracy_levels]
+            total_weight = sum(weights)
+            weights = [w / total_weight for w in weights]
+            return np.random.choice(accuracy_levels, p=weights)
+        
+        else:
+            # Default to uniform
+            return random.choice(accuracy_levels)
+
 
     def reset(self):
         print('Resetting simulator')
@@ -365,7 +494,11 @@ class Simulator:
                 if len(request_description) >= 4:
                     accuracy = float(request_description[3])
                 else:
+                    # No accuracy in trace file - use default (trace should be pre-generated)
+                    # Run generate_accuracy_requirements.py to add accuracy column to trace files
                     accuracy = 100.0
+                    self.log.warning(f'[Time: {self.clock}] No accuracy in trace for {isi_name}. '
+                                    f'Run generate_accuracy_requirements.py to pre-generate.')
                 
                 self.insert_event(start_time, EventType.START_REQUEST, isi_name, runtime=None,
                                   deadline=deadline, qos_level=qos_level, accuracy=accuracy)
@@ -405,7 +538,11 @@ class Simulator:
             if len(request_description) >= 4:
                 accuracy = float(request_description[3])
             else:
+                # No accuracy in trace file - use default (trace should be pre-generated)
+                # Run generate_accuracy_requirements.py to add accuracy column to trace files
                 accuracy = 100.0
+                self.log.warning(f'[Time: {self.clock}] No accuracy in trace for {isi_name}. '
+                                f'Run generate_accuracy_requirements.py to pre-generate.')
 
             self.insert_event(start_time, EventType.START_REQUEST, isi_name, runtime=None,
                               deadline=deadline, qos_level=qos_level, accuracy=accuracy)
@@ -1304,7 +1441,8 @@ class Simulator:
         isi = event.desc
         self.insert_event(end_time, EventType.END_REQUEST,
                         event.desc, id=event.id, qos_level=event.qos_level,
-                        event_counter=event.start_time, accuracy_seen=accuracy_seen)
+                        event_counter=event.start_time, accuracy_seen=accuracy_seen,
+                        accuracy=event.accuracy)  # Pass accuracy requirement
         self.accuracy_logfile.write(str(accuracy_seen) + '\n')
         self.accuracy_per_model[isi].append(accuracy_seen)
         
@@ -1629,6 +1767,17 @@ class Simulator:
                 self.slo_timeouts_per_executor['late'][isi] += 1
             else:
                 self.slo_timeouts_per_executor['late'][isi] = 1
+        
+        # Track accuracy SLO violations (when accuracy_seen < accuracy_required)
+        self.total_accuracy_checked += 1
+        accuracy_required = event.accuracy if event.accuracy else 100.0
+        if event.accuracy_seen is not None and event.accuracy_seen < accuracy_required:
+            self.accuracy_slo_violations += 1
+            if isi in self.accuracy_slo_violations_per_executor:
+                self.accuracy_slo_violations_per_executor[isi] += 1
+            else:
+                self.accuracy_slo_violations_per_executor[isi] = 1
+        
         return
 
     def bump_overall_request_stats(self, event):
@@ -1656,7 +1805,7 @@ class Simulator:
         if type == EventType.END_REQUEST:
             event = Event(start_time, type, desc, runtime, id=id, deadline=deadline,
                           qos_level=qos_level, event_counter=event_counter,
-                          accuracy_seen=accuracy_seen)
+                          accuracy_seen=accuracy_seen, accuracy=accuracy if accuracy else 100.0)
         elif type == EventType.FINISH_BATCH:
             event = Event(start_time, type, desc, runtime, id=id, deadline=deadline,
                           qos_level=qos_level, accuracy=accuracy, predictor=predictor,

@@ -7,7 +7,8 @@ def log_throughput(logger, observation, simulation_time, allocation_window,
                    total_accuracy, total_successful, dropped, late,
                    estimated_throughput, estimated_effective_accuracy,
                    ilp_utilization, proportional_lb, ilp_demand,
-                   demand_ewma):
+                   demand_ewma, accuracy_slo_violations=0, 
+                   accuracy_slo_violation_ratio=0.0):
     ''' Writes aggregate throughput and accuracy logs in the following CSV format:
     wallclock_time,simulation_time,demand,throughput,capacity
     '''
@@ -31,7 +32,8 @@ def log_throughput(logger, observation, simulation_time, allocation_window,
                 f'{effective_accuracy:.2f},{total_accuracy:.2f},{total_successful},'
                 f'{dropped},{late},{estimated_throughput:.1f},'
                 f'{estimated_effective_accuracy:.2f},{ilp_utilization:.2f},'
-                f'{proportional_lb},{ilp_demand:.2f},{demand_ewma:.2f}')
+                f'{proportional_lb},{ilp_demand:.2f},{demand_ewma:.2f},'
+                f'{accuracy_slo_violations},{accuracy_slo_violation_ratio:.4f}')
     
 
 def log_throughput_per_model(logger, observation, simulation_time, allocation_window,

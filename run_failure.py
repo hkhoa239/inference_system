@@ -291,7 +291,8 @@ def main(args):
     rate_logger.info(f'wallclock_time,simulation_time,demand,throughput,capacity,'
                      f'effective_accuracy,total_accuracy,successful,dropped,late,'
                      f'estimated_throughput,estimated_effective_accuracy,ilp_utilization,'
-                     f'proportional_lb,ilp_demand,demand_ewma')
+                     f'proportional_lb,ilp_demand,demand_ewma,accuracy_slo_violations,'
+                     f'accuracy_slo_violation_ratio')
 
     rate_logger_per_model = logging.getLogger('Rate logger per model')
     log_suffix = '_failures' if enable_failures else ''
@@ -312,6 +313,8 @@ def main(args):
     total_accuracy = 0
     total_dropped = 0
     total_late = 0
+    total_accuracy_slo_violations = 0
+    total_accuracy_checked = 0
     total_successful_per_model = {}
     total_accuracy_per_model = {}
     total_dropped_per_model = {}
@@ -444,12 +447,23 @@ def main(args):
         new_total_successful = env.simulator.total_successful
         new_dropped = env.simulator.slo_timeouts['timeouts']
         new_late = env.simulator.slo_timeouts['late']
+        new_accuracy_slo_violations = env.simulator.accuracy_slo_violations
+        new_accuracy_checked = env.simulator.total_accuracy_checked
         estimated_throughput = env.simulator.ilp_stats['estimated_throughput']
         estimated_effective_accuracy = env.simulator.ilp_stats['estimated_effective_accuracy']
         ilp_utilization = env.simulator.ilp_stats['ilp_utilization']
         ilp_demand = env.simulator.ilp_stats['demand']
         proportional_lb = env.simulator.use_proportional
         demand_ewma = sum(env.simulator.ewma_demand.ravel())
+        
+        # Calculate accuracy SLO violation ratio for this window
+        window_accuracy_violations = new_accuracy_slo_violations - total_accuracy_slo_violations
+        window_accuracy_checked = new_accuracy_checked - total_accuracy_checked
+        if window_accuracy_checked > 0:
+            window_accuracy_violation_ratio = window_accuracy_violations / window_accuracy_checked
+        else:
+            window_accuracy_violation_ratio = 0.0
+        
         utils.log_throughput(logger=rate_logger, observation=observation,
                              simulation_time=i, allocation_window=allocation_window,
                              total_accuracy=new_total_accuracy-total_accuracy,
@@ -461,11 +475,15 @@ def main(args):
                              ilp_utilization=ilp_utilization,
                              proportional_lb=proportional_lb,
                              ilp_demand=ilp_demand,
-                             demand_ewma=demand_ewma)
+                             demand_ewma=demand_ewma,
+                             accuracy_slo_violations=window_accuracy_violations,
+                             accuracy_slo_violation_ratio=window_accuracy_violation_ratio)
         total_accuracy = new_total_accuracy
         total_successful = new_total_successful
         total_dropped = new_dropped
         total_late = new_late
+        total_accuracy_slo_violations = new_accuracy_slo_violations
+        total_accuracy_checked = new_accuracy_checked
 
         # Logging per-model_family stats
         new_total_accuracy_per_model = env.simulator.total_accuracy_per_model
@@ -531,6 +549,19 @@ def main(args):
     print(f'Dropped requests: {bumped_failed} dropped ratio: {bumped_violation_ratio}')
     print(f'Late requests: {bumped_late}, late ratio: {bumped_late_ratio}')
     print(f'Total SLO violations (dropped + late): {total_slo_violations}')
+    
+    # Accuracy SLO statistics
+    total_accuracy_slo_violations = env.simulator.accuracy_slo_violations
+    total_accuracy_checked = env.simulator.total_accuracy_checked
+    if total_accuracy_checked > 0:
+        accuracy_slo_violation_ratio = total_accuracy_slo_violations / total_accuracy_checked
+    else:
+        accuracy_slo_violation_ratio = 0.0
+    
+    print()
+    print(f'Accuracy SLO violations: {total_accuracy_slo_violations}')
+    print(f'Total requests with accuracy checked: {total_accuracy_checked}')
+    print(f'Accuracy SLO violation ratio: {accuracy_slo_violation_ratio:.4f}')
 
     # Print failure statistics if enabled
     if enable_failures:

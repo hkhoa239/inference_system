@@ -11,5 +11,5 @@
     "seed": 10,
     "short_run": false,
     "log_to_file": true,
-    "log_path": "endtoend/clipper_lowacc.csv"
+    "log_path": "endtoend/clipper_lowacc-medium-normal_load.csv"
 }

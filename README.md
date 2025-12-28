@@ -77,6 +77,116 @@ This version of Proteus has been extended with additional functionality:
 
 - **Failure Conditions**: Added failure condition handling in each predictor to simulate and handle predictor failures during inference serving. This enhancement allows for more robust testing of the system's resilience and fault tolerance capabilities.
 
+- **Accuracy SLO Tracking**: Added tracking for accuracy SLO violations, measuring when the delivered accuracy doesn't meet the request's accuracy requirement.
+
+## Data Generation Scripts
+
+### Generate Accuracy Requirements (`generate_accuracy_requirements.py`)
+
+This script pre-generates accuracy requirements for trace files by adding a 4th column (accuracy requirement) to each request. Run this once before running simulations to ensure consistent accuracy requirements across runs.
+
+**Usage:**
+
+```bash
+# Basic usage - overwrites original trace files
+python generate_accuracy_requirements.py \
+    --trace-path traces/twitter/asplos/normal_load/300/ \
+    --variants-path traces/model_variants/ \
+    --distribution proportional \
+    --seed 42
+
+# Save to a different output directory
+python generate_accuracy_requirements.py \
+    --trace-path traces/twitter/asplos/normal_load/300/ \
+    --variants-path traces/model_variants/ \
+    --output-path traces/twitter/asplos/normal_load_with_accuracy/300/ \
+    --distribution uniform \
+    --seed 42
+```
+
+**Arguments:**
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--trace-path` | Path to directory containing trace files | Required |
+| `--variants-path` | Path to directory containing model variant files | Required |
+| `--output-path` | Path to save modified trace files | Overwrites originals |
+| `--distribution` | Distribution for generating accuracy: `uniform`, `weighted_low`, `weighted_high`, `proportional` | `proportional` |
+| `--seed` | Random seed for reproducibility | `42` |
+
+**Trace File Format (after generation):**
+
+```
+start_time,qos_level,deadline,accuracy_requirement
+48,1,300,95.97
+83,1,300,100.00
+151,1,300,98.04
+```
+
+### Generate Failure Data (`generate_failure_data.py`)
+
+This script generates predictor failure schedules for failure simulation experiments. It creates failure and recovery events for each predictor with different failure rates per accelerator type.
+
+**Failure Rate Multipliers (applied to base failure_rate):**
+- CPU: 1.5x
+- GPU_PASCAL: 1.5x
+- VPU: 1.0x
+- GPU_AMPERE: 0.5x
+
+**Usage:**
+
+```bash
+# Using defaults
+python generate_failure_data.py
+
+# Using a config file (like run_failure.py)
+python generate_failure_data.py --config_file configs/zipf_exponential/infaas.json
+
+# Customizing parameters via command line
+python generate_failure_data.py \
+    --trace_path traces/twitter/asplos/normal_load/300/ \
+    --allowed_variants_path traces/model_variants/ \
+    --failure_rate 0.0001 \
+    --mean_recovery_time 3000 \
+    --predictors_max 20,20,20,20
+
+# Specify custom output file
+python generate_failure_data.py --output_file my_failures.csv
+```
+
+**Arguments:**
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--config_file` | Configuration file (optional) | None |
+| `--trace_path` | Path to trace files | `traces/model_variants` |
+| `--allowed_variants_path` | Path to allowed variants | `allowed_variants` |
+| `--profiling_data` | Path to profiling data CSV | `profiled_data/onnx_profiling_data.csv` |
+| `--predictors_max` | Max predictors per type: CPU,GPU_AMPERE,VPU,GPU_PASCAL | `10,10,10,10` |
+| `--failure_rate` | Base failure rate | `0.00003` |
+| `--mean_recovery_time` | Mean recovery time in ms | `5000` |
+| `--recovery_distribution` | Recovery time distribution: `exponential`, `uniform`, `constant` | `exponential` |
+| `--fixed_seed` | Random seed for reproducibility | `42` |
+| `--output_file` | Output CSV file path | `traces/predictor_failure_schedule.csv` |
+
+**Output Format (`predictor_failure_schedule.csv`):**
+
+```csv
+predictor_id,acc_type,time_failed,recovery_time
+CPU_0001,CPU,12345,15678
+GPU_AMPERE_0002,GPU_AMPERE,23456,28901
+```
+
+## Running with Failures
+
+To run the simulator with failure simulation enabled:
+
+```bash
+python run_failure.py --config_file configs/medium-normal_load/infaas.json
+```
+
+The config file should include `"enable_failures": true` to enable failure simulation. The failure schedule will be loaded from `traces/predictor_failure_schedule.csv` if it exists, or generated automatically.
+
 ## Citation
 
 If you use this artifact or find it helpful, please cite the original Proteus paper.
