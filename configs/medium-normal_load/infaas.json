@@ -1,10 +1,10 @@
 {
-    "profiling_data": "profiling/aggregate_profiled.csv",
-    "trace_path": "traces/twitter/asplos/medium-normal_load/300",
-    "allowed_variants": "traces/model_variants",
+    "profiling_data": "profiling/runtimes_new_with_ratios.csv",
+    "trace_path": "traces/twitter/asplos/medium-normal_load/300_with_accuracy",
+    "allowed_variants": "traces/model_variants_2",
     "model_allocation": "infaas_v2",
     "job_scheduling": "infaas",
-    "batching": "aimd",
+    "batching": "infaas",
     "enable_failures": true,
     "infaas_slack": 0.05,
     "infaas_downscale_slack": 0.6,
@@ -13,5 +13,5 @@
     "solve_interval": 10,
     "short_run": false,
     "log_to_file": true,
-    "log_path": "endtoend/infaas_aimd_failures-medium-normal_load.csv"
+    "log_path": "endtoend/infaas_infaas_failures-medium-normal_load_new.csv"
 }

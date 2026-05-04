@@ -13,6 +13,32 @@ from core.predict import OnlineKalmanForecaster
 ACC_CONVERSION = {'CPU': 'CPU', 'GPU_AMPERE': 'GPU', 'VPU': 'VPU', 'GPU_PASCAL': 'FPGA'}
 
 
+class PIDScaler:
+    def __init__(self, Kp, Ki, Kd, dt, integral_limit=100.0):
+        self.Kp = Kp
+        self.Ki = Ki
+        self.Kd = Kd
+        self.dt = dt
+        self.integral = 0
+        self.last_error = 0
+        self.integral_limit = integral_limit
+
+    def compute(self, target, current):
+        error = target - current
+        self.integral += error * self.dt
+        
+        # Anti-Windup
+        limit = 500
+        self.integral = max(min(self.integral, limit), -limit)
+        
+        P = self.Kp * error
+        I = self.Ki * self.integral
+        D = self.Kd * (error - self.last_error) / self.dt
+        
+        self.last_error = error
+        return P + I + D
+
+
 class Executor:
     def __init__(self, isi, task_assignment, logging_level, n_qos_levels=1,
                  behavior=Behavior.BESTEFFORT, runtimes=None, variant_runtimes=None,
@@ -38,6 +64,7 @@ class Executor:
 
         self.variant_runtimes = variant_runtimes
         self.variant_loadtimes = variant_loadtimes
+        self.variant_ratios = {}
         self.variant_accuracies = {}
 
         self.model_variants = {}
@@ -65,11 +92,15 @@ class Executor:
         self.num_requests_per_interval = 0
         self.model_can_predict = False
         self.one_step_predict = None
-        self.threshold = 2
+        self.threshold = 0
+        
+        # Khởi tạo thuật toán PIDScaler
+        self.pid_scaler = PIDScaler(Kp=0.1, Ki=0.01, Kd=0.05, dt=1.0)
 
 
     def add_predictor(self, acc_type=AccType.GPU, qos_level=0, variant_name=None):
         profiled_latencies = self.variant_runtimes[acc_type.value]
+        profiled_ratios = self.variant_ratios[acc_type.value] if self.variant_ratios else {}
         
         if variant_name is None:
             min_accuracy = 100.0
@@ -113,7 +144,7 @@ class Executor:
                               profiled_latencies=profiled_latencies, variant_name=variant_name,
                               executor=self, simulator=self.simulator,
                               configured_max_batch_size=self.configured_max_batch_size,
-                              predictor_id=predictor_id)
+                              predictor_id=predictor_id, variant_ratios=profiled_ratios)
         
         self.predictors[predictor.id] = predictor
         self.num_predictor_types[acc_type.value-1 + qos_level*4] += 1
@@ -149,6 +180,10 @@ class Executor:
     
     def set_variant_loadtimes(self, loadtimes=None):
         self.variant_loadtimes = loadtimes
+
+    
+    def set_ratios(self, ratios=None):
+        self.variant_ratios = ratios
 
     
     def remove_predictor_by_id(self, id):
@@ -303,6 +338,8 @@ class Executor:
                 # If there is any predictor that can meet request
                 for key in accuracy_filtered_predictors:
                     _predictor = self.predictors[key]
+                    
+                    
                     self.log.debug(f'[Time: {self.simulator.clock}] infaas predictor profiled latencies: {_predictor.profiled_latencies}')
                     peak_throughput = math.floor(1000 /  _predictor.profiled_latencies[(event.desc, 
                                                     event.qos_level)])
@@ -1365,6 +1402,161 @@ class Executor:
 
         return
 
+
+    def trigger_pid_upscaling(self, allowed_to_take=None, force_upscaling=False):
+        if allowed_to_take is None:
+            allowed_to_take = {1: math.inf, 2: math.inf, 3: math.inf, 4: math.inf}
+            
+        self.log.debug('pid upscaling triggered')
+        infaas_slack = self.simulator.infaas_slack
+
+        incoming_load = self.simulator.total_requests_arr[self.simulator.isi_to_idx[self.isi]]
+        total_peak_throughput = 0
+        active_count = 0
+        for key in self.predictors:
+            predictor = self.predictors[key]
+            batch_size = predictor.get_largest_batch_size()
+            if batch_size == 0:
+                runtime = math.inf
+            else:
+                runtime = self.variant_runtimes[predictor.acc_type][(self.isi, predictor.variant_name, batch_size)]
+                peak_throughput = batch_size * 1000 / runtime
+                total_peak_throughput += peak_throughput
+            if not predictor.is_failed:
+                active_count += 1
+        
+        u_t = self.pid_scaler.compute(incoming_load, total_peak_throughput * infaas_slack)
+        
+        self.log.debug(f'[Time: {self.simulator.clock}] PID output u_t = {u_t}')
+
+        # Deadband and Force upscaling bypass
+        if u_t <= 0.5 and not force_upscaling:
+            self.log.debug(f'[Time: {self.simulator.clock}] u_t <= 0.5, no need for PID upscaling')
+            return
+            
+        # Give artificial boost if force_upscaling is True but u_t is low
+        if force_upscaling and u_t <= 0.5:
+            u_t = incoming_load
+
+        average_predictor_throughput = total_peak_throughput / active_count if active_count > 0 else 1.0
+        
+        # Calculate Kp dynamically for tuning
+        self.pid_scaler.Kp = 1.0 / average_predictor_throughput if average_predictor_throughput > 0 else 0.1
+        self.pid_scaler.Ki = 0.1 * self.pid_scaler.Kp
+        
+        all_possible_actions = []
+        for variant in self.simulator.model_variants[self.isi]:
+            acc = self.variant_accuracies.get((self.isi, variant), 0.0)
+            
+            for acc_enum in [AccType.CPU, AccType.GPU, AccType.VPU, AccType.FPGA]:
+                acc_type_val = acc_enum.value
+                if self.simulator.available_predictors[acc_type_val-1] > 0 and allowed_to_take[acc_type_val] > 0:
+                    # Find best batch size throughput for this variant/acc
+                    best_tp = 0
+                    for bs in self.simulator.allowed_batch_sizes:
+                        if (self.isi, variant, bs) in self.variant_runtimes[acc_type_val]:
+                            rt = self.variant_runtimes[acc_type_val][(self.isi, variant, bs)]
+                            if rt not in [0, math.inf]:
+                                tp = bs * 1000 / rt
+                                if tp > best_tp:
+                                    best_tp = tp
+                                    
+                    if best_tp > 0:
+                        # gain = tp / (100.0001 - acc) (Assuming accuracy is normalized like 0.9. If it's percentage 90.0, adjust)
+                        # We use 100.0001 instead of 1.0001 because accuracy represents percentage 0-100 here in INFaaS
+                        gain = best_tp / (100.0001 - acc)
+                        # gain = best_tp
+                        all_possible_actions.append({
+                            'variant': variant, 'acc_type': acc_enum,
+                            'tp': best_tp, 'acc': acc, 'gain': gain
+                        })
+
+        # 2. Sắp xếp toàn cục theo Gain giảm dần (Tốt nhất lên đầu)
+        all_possible_actions.sort(key=lambda x: x['gain'], reverse=True)
+
+        # 3. For each candidate, add at most one predictor if quota and hardware allow
+        for action in all_possible_actions:
+            acc_type_val = action['acc_type'].value
+            if allowed_to_take[acc_type_val] <= 0:
+                continue
+            if self.simulator.available_predictors[acc_type_val - 1] <= 0:
+                continue
+
+            largest_bs = self.get_largest_batch_size(
+                model_variant=action['variant'], acc_type=acc_type_val)
+            if largest_bs == 0:
+                continue
+
+            self.add_predictor(acc_type=action['acc_type'], variant_name=action['variant'])
+            self.simulator.available_predictors[acc_type_val - 1] -= 1
+            allowed_to_take[acc_type_val] -= 1
+            self.log.debug(
+                f"[Time: {self.simulator.clock}] Executed UPGRADE/REPLICATE for "
+                f"{action['variant']} on HW {acc_type_val} (PID u_t={u_t})")
+
+        return
+
+    def trigger_pid_downscaling(self):
+        self.log.debug('pid downscaling triggered')
+        infaas_slack = self.simulator.infaas_slack
+
+        incoming_load = self.simulator.total_requests_arr[self.simulator.isi_to_idx[self.isi]]
+        total_peak_throughput = 0
+        active_count = 0
+        for key in self.predictors:
+            predictor = self.predictors[key]
+            batch_size = predictor.get_largest_batch_size()
+            if batch_size == 0:
+                runtime = math.inf
+            else:
+                runtime = self.variant_runtimes[predictor.acc_type][(self.isi, predictor.variant_name, batch_size)]
+                peak_throughput = batch_size * 1000 / runtime
+                total_peak_throughput += peak_throughput
+            if not predictor.is_failed:
+                active_count += 1
+                
+        u_t = self.pid_scaler.compute(incoming_load, total_peak_throughput * infaas_slack)
+        self.log.debug(f'[Time: {self.simulator.clock}] PID output u_t = {u_t}')
+
+        # Deadband
+        if u_t >= -1.5:
+            self.log.debug(f'[Time: {self.simulator.clock}] u_t >= -1.5, no need for PID downscaling')
+            return
+
+        # 1. Healthy predictors sorted by ascending accuracy (remove lowest-accuracy first)
+        running_predictors = [p for p in self.predictors.values() if not p.is_failed]
+
+        def get_acc(p):
+            return self.variant_accuracies.get((self.isi, p.variant_name), 0.0)
+
+        running_predictors.sort(key=get_acc)
+
+        # 2. Remove up to one predictor per call (try next candidate if removal fails).
+        for p in running_predictors:
+            remaining_active = sum(1 for prod in self.predictors.values() if not prod.is_failed)
+            if incoming_load > 0 and remaining_active <= 1:
+                self.log.debug(
+                    f"[Time: {self.simulator.clock}] Anti-starvation prevented removal of last "
+                    f"predictor {p.id} for executor {self.isi}")
+                break
+
+            curr_bs = p.get_largest_batch_size()
+            if curr_bs > 0:
+                runtime = self.variant_runtimes[p.acc_type][(self.isi, p.variant_name, curr_bs)]
+                p_tp = curr_bs * 1000 / runtime
+            else:
+                p_tp = 0
+
+            if not self.remove_predictor_by_id(p.id):
+                continue
+
+            self.simulator.available_predictors[p.acc_type - 1] += 1
+            self.log.debug(
+                f"[Time: {self.simulator.clock}] Removed predictor {p.id} to save {p_tp} throughput")
+            break
+
+        return
+
     
     def model_variant_infaas_cost(self, model_variant):
         ''' Returns the accuracy cost of a model variant
@@ -1380,7 +1572,6 @@ class Executor:
         self.log.debug(f'[Time: {self.simulator.clock}] cost: {cost}')
         return cost
 
-    
     def finish_request(self, event, clock):
         if event.id not in self.assigned_requests:
             self.log.warn(f'[Time: {self.simulator.clock}] ERROR: Could not find assigned request.')
@@ -1416,10 +1607,12 @@ class Executor:
         self.log.debug(f'[Time: {self.simulator.clock}] enqueuing request for isi: {event.desc}, arrived at: {self.isi}, id: {self.id}')
         if clock > self.period_interval_end_time + self.interval_time:
             self.period_interval_end_time = clock
-            self.model.update(self.num_requests_per_interval)
-            self.num_requests_per_interval = 0
+            # self.model.update(self.num_requests_per_interval)
+            self.model.num_update += 1
+            
             if self.model.num_update > self.threshold:
-                self.one_step_predict, _, _, _ = self.model.one_step_predict()
+                self.one_step_predict = self.num_requests_per_interval
+            self.num_requests_per_interval = 0
         self.num_requests_per_interval += 1
 
         if self.task_assignment == TaskAssignment.CANARY:
@@ -1484,6 +1677,7 @@ class Executor:
             return
         
         elif self.task_assignment == TaskAssignment.INFAAS:
+            
             self.log.debug(f'[Time: {self.simulator.clock}] Selecting predictor for batch request processing with INFaaS')
 
             accuracy_filtered_predictors = list(filter(lambda key: self.predictors[key].profiled_accuracy >= event.accuracy, self.predictors))
@@ -1495,10 +1689,16 @@ class Executor:
             # There is atleast one predictor that matches the accuracy requirement of the request
             if len(accuracy_filtered_predictors) > 0:
                 # If there is any predictor that can serve request
+                # max_score = 0
                 for key in accuracy_filtered_predictors:
+                    
+                    # _predictor = self.predictors[key]
+                    # score = self.eval(_predictor)
+                    # if score > max_score and score != 0:
+                    #     max_score = score
+                    #     predictor = _predictor
                     _predictor = self.predictors[key]
                     
-                    # Skip failed predictors
                     if _predictor.is_failed:
                         self.log.debug(f'[Time: {self.simulator.clock}] Skipping failed predictor {_predictor.id}')
                         continue
@@ -1522,15 +1722,11 @@ class Executor:
                         continue
 
                 if len(infaas_candidates) > 0:
-                    # We have now found a list of candidate predictors that match
-                    # both accuracy and deadline of the request, sorted by load
                     infaas_candidates.sort(key=lambda x: x.load)
 
-                    # Select the least loaded candidate
                     predictor = infaas_candidates[0]
                     self.log.debug(f'[Time: {self.simulator.clock}] predictor found: {predictor}')
                 else:
-                    # There is no candidate that meets deadline
                     not_found_reason = 'latency_not_met'
                     self.log.debug(f'[Time: {self.simulator.clock}] predictor not found because latency SLO not met')
             else:
@@ -1635,170 +1831,157 @@ class Executor:
             return
         
         elif self.task_assignment == TaskAssignment.PROPOSED:
-            self.log.debug(f'[Time: {self.simulator.clock}] Selecting predictor for batch request processing with Proposed')
+            self.log.debug(f'[Time: {self.simulator.clock}] Selecting predictor for batch request processing with INFaaS')
 
             accuracy_filtered_predictors = list(filter(lambda key: self.predictors[key].profiled_accuracy >= event.accuracy, self.predictors))
-
             predictor = None
             candidates = []
-            not_found_reason = 'None'
-
-            # There is atleast one predictor that matches the accuracy requirement of the request
+            signal = False
+            
+            demand = self.one_step_predict
+            throughput = self.estimate_throuhput_of_executor_per_100_ms()
+            efficiency = True
+            # if demand is not None and throughput is not None and demand > throughput:
+                # print(f'demand: {demand}, throughput: {throughput}')
+                # time.sleep(0.25)
+                # efficiency = False
+            
             if len(accuracy_filtered_predictors) > 0:
-                # If there is any predictor that can serve request
+                max_score = 0
                 for key in accuracy_filtered_predictors:
                     _predictor = self.predictors[key]
-                    
-                    # Skip failed predictors
                     if _predictor.is_failed:
-                        self.log.debug(f'[Time: {self.simulator.clock}] Skipping failed predictor {_predictor.id}')
                         continue
-                    batch_size = _predictor.max_batch_size
-                    executor_isi = _predictor.executor.isi
-                    if batch_size == 0:
-                        profiled_latency = math.inf
-                        peak_throughput = 0
-                    else:
-                        profiled_latency = _predictor.profiled_latencies[(executor_isi, _predictor.variant_name, batch_size)]
-                        peak_throughput = math.floor(batch_size * 1000 / profiled_latency)
-                    queued_requests = len(_predictor.request_dict)
-
-                    self.log.debug(f'[Time: {self.simulator.clock}] Throughput: {peak_throughput}')
-                    self.log.debug(f'[Time: {self.simulator.clock}] Queued requests: {queued_requests}')
-                    if peak_throughput > queued_requests:
-                        success_rate = _predictor.get_success_rate()
-                        score = success_rate * peak_throughput
-                        _predictor.set_load(score)
-                        candidates.append(_predictor)
-                    else:
-                        continue
-
-                if len(candidates) > 0:
-                    # We have now found a list of candidate predictors that match
-                    # both accuracy and deadline of the request, sorted by load
-                    candidates.sort(key=lambda x: x.load, reverse=True)
-
-                    # Select the least loaded candidate
-                    predictor = candidates[0]
-                    # weights = list(map(lambda x: x.load, candidates))
-                    # total_weight = sum(weights)
-                    # if total_weight > 0:
-                    #     predictor = random.choices(candidates, weights=weights, k=1)[0]
-                    # else:
-                    #     # All loads are 0, so just pick randomly without weights
-                    #     predictor = random.choice(candidates)
-                    self.log.debug(f'[Time: {self.simulator.clock}] predictor found: {predictor}')
-                else:
-                    # There is no candidate that meets deadline
-                    not_found_reason = 'latency_not_met'
-                    self.log.debug(f'[Time: {self.simulator.clock}] predictor not found because latency SLO not met')
-            else:
-                # There is no predictor that even matches the accuracy requirement of the request
-                not_found_reason = 'accuracy_not_met'
-                self.log.debug(f'[Time: {self.simulator.clock}] predictor not found because accuracy not met')
-            
-            
-            # (Line 8) If we still cannot find one, we try to serve with the closest
-            # possible accuracy and/or deadline
-            isi_name = event.desc
-            # No predictor has been found yet, either because accuracy not met or deadline not met
+                   
+                    score = self.eval(_predictor, efficiency)
+                    
+                    if score > max_score:
+                        max_score = score
+                        predictor = _predictor
+                # if predictor is not None and predictor.busy:
+                #     print(f'predictor is busy: {predictor}')
+                #     time.sleep(0.25)
+                # if predictor is not None and max_score < 0.3:
+                #     signal = True
+                # if predictor.busy:
             if predictor is None:
-                # Now we try to find an inactive model variant that can meet accuracy+deadline
-                
+                isi_name = event.desc
                 inactive_candidates = {}
                 checked_variants = set(map(lambda key: self.predictors[key].variant_name, self.predictors))
-                self.log.debug(f'[Time: {self.simulator.clock}] checked variants: {checked_variants}')
-
+                
                 for model_variant in self.model_variants[isi_name]:
-                    # If we already checked for this variant
-                    if model_variant in checked_variants:
+                    # if model_variant in checked_variants:
+                    #     continue
+                    if self.variant_accuracies[(isi_name, model_variant)] < event.accuracy:
                         continue
                     else:
                         for acc_type in AccType:
                             predictor_type = acc_type.value
                             largest_batch_size = self.get_largest_batch_size(model_variant=model_variant, acc_type=acc_type.value)
-                            
                             if largest_batch_size == 0:
                                 largest_batch_size = 1
-
                             runtime = self.variant_runtimes[predictor_type][(isi_name, model_variant, largest_batch_size)]
-
-                            self.log.debug(f'[Time: {self.simulator.clock}] infaas, runtime: {runtime}, deadline: {event.deadline}')
-                            
+                            if math.isinf(runtime):
+                                continue
                             loadtime = self.variant_loadtimes[(isi_name, model_variant)]
                             total_time = runtime + loadtime
-
                             if total_time < event.deadline:
                                 inactive_candidates[(model_variant, acc_type)] = total_time
-                self.log.debug(f'[Time: {self.simulator.clock}] inactive candidates: {inactive_candidates}')
 
                 for candidate in inactive_candidates:
                     model_variant, acc_type = candidate
-
-                    if self.num_predictor_types[acc_type.value-1 + event.qos_level*4] < self.max_acc_per_type and self.simulator.available_predictors[acc_type.value-1] > 0:
+                    
+                    # 1. Tinh tong luong request toan he thong
+                    total_incoming_load = sum(self.simulator.total_requests_arr)
+                    # 2. Tinh ti le request cua model nay
+                    incoming_load = self.simulator.total_requests_arr[self.simulator.isi_to_idx[self.isi]]
+                    load_ratio = incoming_load / total_incoming_load if total_incoming_load > 0 else 0
+                    
+                    # 3. Tinh nang luc cap phat hien co cho acc_type tong the
+                    acc_type_idx = acc_type.value - 1
+                    available_hardware = self.simulator.available_predictors[acc_type_idx]
+                    
+                    # Estimate the total global capacity for this hardware
+                    # (Available in resource pool + total already consumed across all executors)
+                    consumed_across_all = sum(
+                        e.num_predictor_types[acc_type_idx + event.qos_level * 4] 
+                        for e in self.simulator.executors.values()
+                    )
+                    total_hw_capacity = available_hardware + consumed_across_all
+                    
+                    # 4. Tinh quota ma model nay duoc thep chiem dung
+                    quota = max(1, math.ceil(total_hw_capacity * load_ratio))
+                    current_active = self.num_predictor_types[acc_type_idx + event.qos_level * 4]
+                    
+                    if current_active < quota and self.simulator.available_predictors[acc_type_idx] > 0:
                         predictor_id = self.add_predictor(acc_type=acc_type, variant_name=model_variant)
-                        self.simulator.available_predictors[acc_type.value-1] -= 1
+                        self.simulator.available_predictors[acc_type_idx] -= 1
                         predictor = self.predictors[predictor_id]
-                        self.log.debug(f'Predictor {predictor} added from inactive variants')
                         break
-            
-            if predictor is None:
-                self.log.debug('No predictor found from inactive variants either')
-                # Filter out failed predictors before sorting
-                healthy_predictors = dict(filter(lambda x: not x[1].is_failed, self.predictors.items()))
-                if len(healthy_predictors) == 0:
-                    self.log.warn(f'[Time: {self.simulator.clock}] No healthy predictors available')
-                    # Continue to final check below
-                else:
-                    closest_acc_candidates = sorted(healthy_predictors, key=lambda x: abs(healthy_predictors[x].profiled_accuracy - event.accuracy))
-
-                    for candidate in closest_acc_candidates:
-                        _predictor = healthy_predictors[candidate]
-                        variant_name = _predictor.variant_name
-                        acc_type = _predictor.acc_type
-                        batch_size = _predictor.get_infaas_batch_size()
-
-                        if batch_size == 0:
-                            batch_size = 1
-
-                        runtime = self.variant_runtimes[acc_type][(isi_name, variant_name, batch_size)]
-
-                        peak_throughput = math.floor(batch_size * 1000 / runtime)
-                        queued_requests = len(_predictor.request_dict)
-
-                        self.log.debug(f'[Time: {self.simulator.clock}] Throughput: {peak_throughput}')
-                        self.log.debug(f'[Time: {self.simulator.clock}] Queued requests: {queued_requests}')
-                        if peak_throughput > queued_requests and runtime <= event.deadline:
-                            _predictor.set_load(float(queued_requests)/peak_throughput)
-                            predictor = _predictor
-                            self.log.debug(f'[Time: {self.simulator.clock}] closest predictor {predictor} found')
-                            break
-                        else:
-                            continue
+                    else:
+                        self.log.debug(f"[Time: {self.simulator.clock}] Model {self.isi} denied predictor allocation (Active: {current_active}, Quota: {quota})")
 
             if predictor is None:
-                self.log.debug(f'[Time: {self.simulator.clock}] infaas: predictor not found. not sure what to do here')
-                # Filter out failed predictors before choosing
                 healthy_predictors = dict(filter(lambda x: not x[1].is_failed, self.predictors.items()))
                 if len(healthy_predictors) == 0:
                     self.simulator.bump_failed_request_stats(event)
-                    self.log.warn(f'[Time: {self.simulator.clock}] failed request because no healthy predictor available')
+                    self.log.warn(f'[Time: {self.simulator.clock}] No healthy predictors available for PROPOSED fallback')
                     return
+                
                 closest_acc_candidates = sorted(healthy_predictors, key=lambda x: abs(healthy_predictors[x].profiled_accuracy - event.accuracy))
-                if len(closest_acc_candidates) == 0:
-                    self.simulator.bump_failed_request_stats(event)
-                    return
-                predictor = healthy_predictors[random.choice(closest_acc_candidates)]
+                for candidate in closest_acc_candidates:
+                    _predictor = healthy_predictors[candidate]
+                    variant_name = _predictor.variant_name
+                    acc_type = _predictor.acc_type
+                    batch_size = _predictor.max_batch_size
 
-            self.log.debug(f'[Time: {self.simulator.clock}] enqueuing request at predictor {predictor}')
-            predictor.enqueue_request(event, clock)
+                    if batch_size == 0:
+                        batch_size = 1
+
+                    runtime = self.variant_runtimes[acc_type][(isi_name, variant_name, batch_size)]
+
+                    peak_throughput = math.floor(batch_size * 1000 / runtime)
+                    queued_requests = len(_predictor.request_dict)
+
+                    if peak_throughput > queued_requests and runtime <= event.deadline:
+                        _predictor.set_load(float(queued_requests)/peak_throughput)
+                        predictor = _predictor
+                        break
+                    else:
+                        continue
+                    
+            if predictor is None:
+                self.simulator.bump_failed_request_stats(event)
+                return
+            predictor.enqueue_request(event, clock, signal)
             self.assigned_requests[event.id] = predictor
             return
 
+    def eval(self, predictor, efficiency):
+        current_size = len(predictor.request_queue)
+        t_base = self.variant_runtimes[predictor.acc_type][(predictor.executor.isi, predictor.variant_name, 1)]
+        
+        if current_size > predictor.max_batch_size or predictor.max_batch_size == 0:
+            return 0
+        if current_size == 0 and not predictor.busy:
+            return 1
+        if predictor.busy:
+            # Get the processing time for max batch size
+            max_batch_size_time = self.variant_runtimes[predictor.acc_type][(predictor.executor.isi, predictor.variant_name, predictor.max_batch_size)]
+            return t_base / max_batch_size_time
+        first_request = predictor.request_queue[0]
+        avg_waiting_time = (self.simulator.clock - first_request.start_time) / current_size
+        size_norm = predictor.find_batch_size_with_len(current_size+1)
+        if size_norm == 0:
+            return 0
+        ratio = self.variant_ratios[predictor.acc_type][(predictor.executor.isi, predictor.variant_name, size_norm)]
+        if ratio is None:
+            return 0
+        if efficiency:
+            return (current_size + 1) * t_base / (avg_waiting_time * current_size + ratio * t_base)
         else:
-            raise ExecutorException(f'Unrecognized task assignment/job scheduling '
-                                    f'algorithm for batch request processing')
-
+            return avg_waiting_time / (t_base*ratio)
+        return score
     
     def apply_routing_table(self, routing_table={}):
         ''' Applies a given routing table to change the executor's current

@@ -8,6 +8,7 @@ import pprint
 import numpy as np
 import pandas as pd
 import csv
+import math
 from core.common import Event, EventType
 from core.executor import Executor, AccType
 from core.exceptions import SimulatorException
@@ -95,6 +96,11 @@ class Simulator:
         self.gpu_variant_runtimes = {}
         self.vpu_variant_runtimes = {}
         self.fpga_variant_runtimes = {}
+        
+        self.cpu_variant_latency_ratios = {}
+        self.gpu_variant_latency_ratios = {}
+        self.vpu_variant_latency_ratios = {}
+        self.fpga_variant_latency_ratios = {}
 
         self.requests_per_model = {}
         self.failed_per_model = {}
@@ -122,6 +128,7 @@ class Simulator:
         self.max_batch_size = max_batch_size
         self.slo_dict = {}
         self.allowed_batch_sizes = [1, 2, 4, 8]
+        # self.allowed_batch_sizes = [1, 2, 4, 8]
         self.profiled_filename = profiling_data
 
         self.model_assignment = model_assignment
@@ -207,6 +214,7 @@ class Simulator:
         self.set_executor_variant_accuracies()
         self.set_executor_variant_runtimes()
         self.set_executor_variant_loadtimes()
+        self.set_executor_ratios()
 
         self.set_largest_batch_sizes()
 
@@ -296,6 +304,12 @@ class Simulator:
             isi_name = self.idx_to_executor[idx]
             self.executors[isi_name].set_variant_runtimes(self.model_variant_runtimes)
 
+    
+    def set_executor_ratios(self):
+        for idx in self.idx_to_executor:
+            isi_name = self.idx_to_executor[idx]
+            self.executors[isi_name].set_ratios(self.model_variant_ratios)
+
 
     def set_executor_loadtimes(self):
         for idx in self.idx_to_executor:
@@ -315,8 +329,10 @@ class Simulator:
 
                     model_variants.append(model_variant)
                     self.model_variant_accuracies[(isi_name, model_variant)] = accuracy
+                    
         else:
             raise SimulatorException(f'path not found: {filename}')
+        
         return model_variants
 
     def get_accuracy_levels_for_isi(self, isi_name):
@@ -629,6 +645,8 @@ class Simulator:
         acc_types = profiled['acc_type']
         batch_sizes = profiled['batch_size']
         latencies = profiled['latency']
+        # Extract latency_ratio if it exists in the profiled data
+        latency_ratios = profiled.get('latency_ratio', pd.Series([np.nan] * len(profiled)))
         isi_list = []
         for idx in range(profiled.shape[0]):
             model_variant = model_variants[idx]
@@ -641,6 +659,7 @@ class Simulator:
             acc_type = acc_types[idx]
             batch_size = batch_sizes[idx]
             latency = latencies[idx]
+            latency_ratio = latency_ratios[idx] if not pd.isna(latency_ratios[idx]) else None
 
             if batch_size not in self.allowed_batch_sizes:
                 continue
@@ -653,12 +672,19 @@ class Simulator:
             if acc_type == 'CPU':
                 self.cpu_variant_runtimes[tuple] = latency
                 self.vpu_variant_runtimes[tuple] = latency
+                if latency_ratio is not None:
+                    self.cpu_variant_latency_ratios[tuple] = latency_ratio
+                    self.vpu_variant_latency_ratios[tuple] = latency_ratio
             elif acc_type == 'GPU_AMPERE':
                 self.gpu_variant_runtimes[tuple] = latency
+                if latency_ratio is not None:
+                    self.gpu_variant_latency_ratios[tuple] = latency_ratio
             elif acc_type == 'GPU_PASCAL':
                 self.fpga_variant_runtimes[tuple] = latency
+                if latency_ratio is not None:
+                    self.fpga_variant_latency_ratios[tuple] = latency_ratio
 
-            self.log.debug(f'[Time: {self.clock}] ({isi_name}, {model_variant}, {batch_size}): {latency}, {acc_type}')
+            self.log.debug(f'[Time: {self.clock}] ({isi_name}, {model_variant}, {batch_size}): {latency}, {acc_type}, latency_ratio: {latency_ratio}')
         
         # If there are unfilled entries that have not been profiled, set their
         # latencies to be effectively infinite so we don't use them
@@ -676,11 +702,24 @@ class Simulator:
                         self.vpu_variant_runtimes[tuple] = np.inf
                     if tuple not in self.fpga_variant_runtimes:
                         self.fpga_variant_runtimes[tuple] = np.inf
+                    
+                    # Set default latency_ratio to None for unfilled entries
+                    if tuple not in self.cpu_variant_latency_ratios:
+                        self.cpu_variant_latency_ratios[tuple] = None
+                    if tuple not in self.gpu_variant_latency_ratios:
+                        self.gpu_variant_latency_ratios[tuple] = None
+                    if tuple not in self.vpu_variant_latency_ratios:
+                        self.vpu_variant_latency_ratios[tuple] = None
+                    if tuple not in self.fpga_variant_latency_ratios:
+                        self.fpga_variant_latency_ratios[tuple] = None
 
         self.log.debug(f'[Time: {self.clock}] Total profiled entries: {profiled.shape[0]}')
 
         self.model_variant_runtimes = {1: self.cpu_variant_runtimes, 2: self.gpu_variant_runtimes,
                                        3: self.vpu_variant_runtimes, 4: self.fpga_variant_runtimes}
+        
+        self.model_variant_ratios = {1: self.cpu_variant_latency_ratios, 2: self.gpu_variant_latency_ratios,
+                                     3: self.vpu_variant_latency_ratios, 4: self.fpga_variant_latency_ratios}
         return
 
     def set_largest_batch_sizes(self):
@@ -749,6 +788,11 @@ class Simulator:
             return element
         elif element == 'onnxruntime_gpu_ampere':
             return 'GPU_AMPERE'
+        elif element == 'onnxruntime_gpu_blackwell':
+            # Map newer Blackwell GPU profiling onto the existing high-end GPU slot
+            # so that runtimes_new.csv (and similar profiles) can be ingested without
+            # changing the rest of the simulator's accelerator architecture.
+            return 'GPU_AMPERE'
         elif element == 'onnxruntime_gpu_pascal':
             return 'GPU_PASCAL'
         elif element == 'onnxruntime_cpu':
@@ -773,7 +817,8 @@ class Simulator:
         '''
         profiled = pd.read_csv(self.profiled_filename)
         profiled = profiled.rename({'Model': 'model_variant', 'Accel': 'acc_type',
-                                    'batchsize': 'batch_size', '50th_pct': 'latency'},
+                                    'batchsize': 'batch_size', '50th_pct': 'latency',
+                                    'latency_ratio': 'latency_ratio'},
                                     axis='columns')
         profiled = profiled.applymap(self.replace_profiled_strings)
         
@@ -820,6 +865,43 @@ class Simulator:
         for key in self.executors:
             executor = self.executors[key]
             executor.trigger_infaas_v3_downscaling()
+
+    def trigger_pid_upscaling(self):
+        sorted_executors = sorted(
+            self.executors.values(),
+            key=lambda e: self.total_requests_arr[self.isi_to_idx[e.isi]],
+            reverse=True
+        )
+        
+        total_incoming_load = sum(self.total_requests_arr)
+        
+        for executor in sorted_executors:
+            incoming_load = self.total_requests_arr[self.isi_to_idx[executor.isi]]
+            allowed_to_take = {1: math.inf, 2: math.inf, 3: math.inf, 4: math.inf}
+            force_upscaling = False
+            
+            if total_incoming_load > 0 and incoming_load > 0:
+                allowed_to_take = {
+                    1: max(1, math.ceil(self.available_predictors[0] * (incoming_load / total_incoming_load))),
+                    2: max(1, math.ceil(self.available_predictors[1] * (incoming_load / total_incoming_load))),
+                    3: max(1, math.ceil(self.available_predictors[2] * (incoming_load / total_incoming_load))),
+                    4: max(1, math.ceil(self.available_predictors[3] * (incoming_load / total_incoming_load)))
+                }
+                
+                # Check if this executor has 0 active predictors
+                active_count = sum(1 for p in executor.predictors.values() if not p.is_failed)
+                if active_count == 0:
+                    force_upscaling = True
+            
+            executor.trigger_pid_upscaling(allowed_to_take=allowed_to_take, force_upscaling=force_upscaling)
+
+    def trigger_pid_downscaling(self):
+        sorted_executors = sorted(
+            self.executors.values(),
+            key=lambda e: self.total_requests_arr[self.isi_to_idx[e.isi]]
+        )
+        for executor in sorted_executors:
+            executor.trigger_pid_downscaling()
 
     def get_runtimes(self, isi_index):
         runtimes = []

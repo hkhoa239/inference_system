@@ -26,7 +26,7 @@ class Predictor:
     def __init__(self, logging_level, acc_type=AccType.CPU, qos_level=0,
                  profiled_accuracy=100.0, profiled_latencies={}, variant_name=None,
                  executor=None, simulator=None, configured_max_batch_size=None,
-                 predictor_id=None):
+                 predictor_id=None, variant_ratios={}):
         # attributes related to predictor hardware
         self.log = logging.getLogger(__name__)
         self.log.setLevel(logging_level)
@@ -38,6 +38,7 @@ class Predictor:
         self.qos_level = qos_level
         self.profiled_accuracy = profiled_accuracy
         self.profiled_latencies = profiled_latencies
+        self.variant_ratios = variant_ratios
 
         # attributes related to current status
         self.busy = False
@@ -262,7 +263,7 @@ class Predictor:
                 return i
         return self.max_batch_size
 
-    def enqueue_request_kalman(self, event, clock):
+    def enqueue_request_kalman(self, event, clock, signal=False):
         
         self.predictor_log.debug(f'enqueued,{clock}')
         self.request_dict[event.id] = 1
@@ -276,7 +277,8 @@ class Predictor:
         if self.busy:
             self.generate_head_slo_expiring()
             return
-        
+    
+
         # Adaptive batching using Kalman filter prediction
         # If we have a prediction and multiple requests in queue, decide whether to batch now or wait
         if self.executor.one_step_predict is not None and len(self.request_queue) > 1:
@@ -293,7 +295,8 @@ class Predictor:
             # Calculate adaptive batch size based on predicted load vs actual capacity
             # This scales the peak throughput by the ratio of predicted to estimated requests
             adaptive_load_factor = predicted_request_count / executor_throughput
-            adaptive_batch_size_estimate = adaptive_load_factor * self.peak_throughput * 0.1
+            adaptive_batch_size_estimate = adaptive_load_factor * self.max_batch_size
+            
             adaptive_batch_size = self.find_batch_size_with_len(adaptive_batch_size_estimate)
             
             # Calculate average waiting time per request currently in queue
@@ -368,6 +371,108 @@ class Predictor:
         return
 
 
+    def enqueue_request_proposed(self, event, clock, signal=False):
+        
+        self.predictor_log.debug(f'enqueued,{clock}')
+        self.request_dict[event.id] = 1
+        self.request_queue.append(event)
+        self.event_counter += 1
+        self.incoming_requests_per_step += 1
+        
+        # Track total requests for success rate calculation
+        self.increment_total_requests()
+        
+        if self.busy:
+            self.generate_head_slo_expiring()
+            return
+        # if signal:
+        #     batch_size = self.find_batch_size(len(self.request_queue))
+        #     if batch_size == -1:
+        #         batch_size = self.max_batch_size
+        #     self.process_batch(clock, batch_size)
+        #     return
+        
+        # else:
+        if self.executor.one_step_predict is not None and len(self.request_queue) > 1:
+            head_request = self.request_queue[0]
+            queue_length = len(self.request_queue)
+            current_batch_size = self.find_batch_size(queue_length)
+            time_since_head_arrival = clock - head_request.start_time
+            
+            predicted_request_count = self.executor.one_step_predict
+            executor_throughput = self.executor.estimate_throuhput_of_executor_per_100_ms()
+            
+            adaptive_load_factor = predicted_request_count / executor_throughput
+            adaptive_batch_size_estimate = adaptive_load_factor * self.max_batch_size
+            adaptive_batch_size = self.find_batch_size_with_len(adaptive_batch_size_estimate)
+            # print(f'adaptive_batch_size_estimate: {adaptive_batch_size_estimate}')
+            # time.sleep(0.5)
+            avg_waiting_time_per_request = time_since_head_arrival / (queue_length - 1)
+            
+            adaptive_batch_latency = self.batch_processing_latency(adaptive_batch_size, head_request)
+            predicted_avg_processing_time = (avg_waiting_time_per_request * (adaptive_batch_size - 1) + 
+                                            adaptive_batch_latency) / adaptive_batch_size
+            
+            current_batch_latency = self.batch_processing_latency(current_batch_size, head_request)
+            current_avg_processing_time = (current_batch_latency + time_since_head_arrival) / queue_length
+        
+            
+            if predicted_avg_processing_time > current_avg_processing_time:
+                self.process_batch(clock, current_batch_size)
+                return
+            
+            
+        first_request_expiring = True
+        queued_requests = len(self.request_queue)
+        while first_request_expiring and queued_requests > 0:
+            first_request = self.request_queue[0]
+            first_request_expiration = first_request.start_time + first_request.deadline
+            
+            batch_size = self.find_batch_size(queued_requests)
+            if batch_size == -1:
+                batch_size = self.max_batch_size
+            batch_processing_time = self.batch_processing_latency(batch_size, first_request)
+            popped = False
+            if clock + batch_processing_time > first_request_expiration:
+                failed_request = self.request_queue.pop(0)
+                self.simulator.bump_failed_request_stats(failed_request)
+                self.increment_failed_requests()  
+                queued_requests = len(self.request_queue)
+                popped = True
+            else:
+                first_request_expiring = False        
+        self.generate_head_slo_expiring()
+        
+        if queued_requests == 0:
+            return
+        
+        batch_size = self.find_batch_size(queued_requests)
+        if batch_size == -1:
+            self.process_batch(clock, self.max_batch_size)
+        else:
+            first_request = self.request_queue[0]
+            first_request_expiration = first_request.start_time + first_request.deadline
+            if clock > first_request_expiration:
+                raise PredictorException('Expired request has not been removed from the queue')
+            if self.batch_processing_latency(1, first_request) > first_request.deadline:
+                if 'infaas' in self.simulator.model_assignment:
+                    self.simulator.bump_failed_request_stats(first_request)
+                    self.increment_failed_requests()  
+                else:
+                    raise PredictorException(f'Request cannot be processed even with batch size '
+                                            f'of 1. deadline: {first_request.deadline}, processing '
+                                            f'latency: {self.batch_processing_latency(1, first_request)}')
+            max_waiting_time = first_request_expiration - self.batch_processing_latency(batch_size, first_request)
+            if clock < max_waiting_time:
+                self.generate_slo_expiring(first_request, max_waiting_time)
+                self.log.debug("Generated SLO_EXPIRING event for request to expire at max_waiting_time"
+                               f"{max_waiting_time}")
+            else:
+               batch_size = self.find_batch_size(requests=len(self.request_queue)-1)
+               self.log.debug(f'Calling process batch from enqueue_request_kalman')
+               self.process_batch(clock, batch_size)
+        return
+
     
     def enqueue_request(self, event, clock, signal=False):
         ''' Add the request to the request queue of this predictor
@@ -377,6 +482,10 @@ class Predictor:
             clock: Current simulation time
             signal: If True, process all queued requests immediately after enqueueing (for PROPOSED algorithm)
         '''
+        if self.is_failed:
+            self.simulator.bump_failed_request_stats(event)
+            self.increment_failed_requests()  # Track failure for success rate
+            return
         
         if self.task_assignment == TaskAssignment.INFAAS and self.batching_algo == 'kalman':
             self.enqueue_request_kalman(event, clock)
@@ -385,7 +494,7 @@ class Predictor:
             self.enqueue_request_kalman(event, clock)
             return
         elif self.task_assignment == TaskAssignment.PROPOSED and self.batching_algo == 'kalman':
-            self.enqueue_request_kalman(event, clock)
+            self.enqueue_request_proposed(event, clock, signal)
             return
         
         
@@ -400,12 +509,7 @@ class Predictor:
         
         # PROPOSED algorithm: If signal is True, process batch immediately
         
-        if self.task_assignment == TaskAssignment.PROPOSED and signal and not self.busy:
-            queue_length = len(self.request_queue)
-            batch_size = self.find_batch_size(queue_length)
-            self.log.debug(f'[Time: {self.simulator.clock}] PROPOSED: Signal received, processing batch of size {batch_size} (queue: {queue_length})')
-            self.process_batch(clock, batch_size)
-            return
+        
 
         # If predictor is busy, we have to wait until we get a FINISH_BATCH event
         # before we further process this request
@@ -426,6 +530,13 @@ class Predictor:
                     return
             else:
                 self.generate_head_slo_expiring()
+            return
+        
+        if signal:
+            batch_size = self.find_batch_size(len(self.request_queue))
+            if batch_size == -1:
+                batch_size = self.max_batch_size
+            self.process_batch(clock, batch_size)
             return
 
         # If we are past t_w(q), execute queue with q-1 requests
@@ -489,6 +600,7 @@ class Predictor:
                 if 'infaas' in self.simulator.model_assignment:
                     self.simulator.bump_failed_request_stats(first_request)
                     self.increment_failed_requests()  # Track failure for success rate
+               
                 else:
                     raise PredictorException(f'Request cannot be processed even with batch size '
                                             f'of 1. deadline: {first_request.deadline}, processing '
@@ -696,6 +808,17 @@ class Predictor:
                     if len(self.request_queue) > self.max_batch_size:
                         self.process_batch(clock, self.max_batch_size)
                 return
+            elif self.batching_algo == 'kalman':
+                if self.expiring_waiting:
+                    self.expiring_waiting = False
+                    batch_size = self.find_batch_size(len(self.request_queue))
+                    if batch_size == -1:
+                        batch_size = self.max_batch_size
+                    self.process_batch(clock, batch_size)
+                else:
+                    if len(self.request_queue) > self.max_batch_size:
+                        self.process_batch(clock, self.max_batch_size)
+                return
         else:
             self.log.error(f'[Time: {self.simulator.clock}] finish_batch_callback encountered unexpected task '
                           f'assignment algorithm: {self.task_assignment}')
@@ -827,6 +950,11 @@ class Predictor:
             self.log.debug(f'[Time: {self.simulator.clock}] slo_expiring_callback: Trying to find appropriate batch size. '
                            f'Number of requests in queue: {len(self.request_queue)}, '
                            f'batch size returned: {batch_size}')
+        elif self.task_assignment == TaskAssignment.CANARY and self.batching_algo == 'kalman':
+            batch_size = self.find_batch_size(requests=len(self.request_queue))
+            self.log.debug(f'[Time: {self.simulator.clock}] slo_expiring_callback: Trying to find appropriate batch size. '
+                           f'Number of requests in queue: {len(self.request_queue)}, '
+                           f'batch size returned: {batch_size}')
         elif self.task_assignment == TaskAssignment.PROPOSED and self.batching_algo == 'infaas':
             batch_size = self.infaas_batch_size
             if batch_size == 0:
@@ -844,6 +972,12 @@ class Predictor:
                 batch_size = self.infaas_batch_size
                 if batch_size == 0:
                     batch_size = 1
+                    
+        elif self.task_assignment == TaskAssignment.PROPOSED and self.batching_algo == 'kalman':
+            batch_size = self.find_batch_size(requests=len(self.request_queue))
+            self.log.debug(f'[Time: {self.simulator.clock}] slo_expiring_callback: Trying to find appropriate batch size. '
+                           f'Number of requests in queue: {len(self.request_queue)}, '
+                           f'batch size returned: {batch_size}')
         
         if batch_size == -1:
             # this can happen in two cases:

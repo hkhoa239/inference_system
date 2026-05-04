@@ -116,7 +116,6 @@ def pregenerate_accuracy_for_trace(trace_path, variants_path, output_path=None,
         
         lines_to_write = []
         requests_processed = 0
-        already_has_accuracy = 0
         
         with open(input_filepath, mode='r') as readfile:
             for line in readfile:
@@ -129,16 +128,15 @@ def pregenerate_accuracy_for_trace(trace_path, variants_path, output_path=None,
                 
                 fields = line.split(',')
                 
-                if len(fields) >= 4:
-                    # Accuracy already exists, keep as is
-                    lines_to_write.append(line)
-                    already_has_accuracy += 1
-                else:
-                    # Generate accuracy requirement and add as 4th column
-                    accuracy = generate_accuracy_requirement(accuracy_levels, model_variants, 
-                                                            distribution=distribution)
-                    new_line = f'{line},{accuracy:.2f}'
-                    lines_to_write.append(new_line)
+                # Always regenerate accuracy requirement (overwrite if exists)
+                # Take only first 3 fields (start_time, qos_level, deadline)
+                base_fields = ','.join(fields[:3])
+                
+                # Generate new accuracy requirement
+                accuracy = generate_accuracy_requirement(accuracy_levels, model_variants, 
+                                                        distribution=distribution)
+                new_line = f'{base_fields},{int(accuracy)}'
+                lines_to_write.append(new_line)
                 
                 requests_processed += 1
         
@@ -147,7 +145,7 @@ def pregenerate_accuracy_for_trace(trace_path, variants_path, output_path=None,
             for line in lines_to_write:
                 writefile.write(line + '\n')
         
-        print(f'  -> {requests_processed} requests processed, {already_has_accuracy} already had accuracy')
+        print(f'  -> {requests_processed} requests processed')
         print(f'  -> Saved to: {output_filepath}')
     
     print(f'\nDone! Pre-generated accuracy requirements saved to: {output_path}')
@@ -177,6 +175,12 @@ def main():
         seed=args.seed
     )
 
+
+# python generate_accuracy_requirements.py --trace-path traces/twitter/asplos/medium-normal_load/300/ --variants-path traces/model_variants/ --distribution weighted_low --seed 42 --output-path traces/twitter/asplos/medium-normal_load/300_weighted_low 
+# 
+# # python generate_accuracy_requirements.py --trace-path traces/twitter/asplos/zipf_exponential_bursty/300/ --variants-path traces/model_variants/ --distribution uniform --seed 42 --output-path traces/twitter/asplos/zipf_exponential_bursty/300_uniform
+
+# python generate_accuracy_requirements.py --trace-path traces/twitter/asplos/medium-normal_load/300/ --variants-path traces/model_variants/ --distribution uniform --seed 42 --output-path traces/twitter/asplos/medium-normal_load/300_uniform 
 
 if __name__ == '__main__':
     main()

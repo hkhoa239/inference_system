@@ -1,10 +1,10 @@
 {
-    "profiling_data": "profiling/aggregate_profiled.csv",
-    "trace_path": "traces/twitter/asplos/zipf_exponential_bursty/300",
+    "profiling_data": "profiling/aggregate_profiled_with_ratios_1.csv",
+    "trace_path": "traces/twitter/asplos/zipf_exponential_bursty/300_weighted_low",
     "allowed_variants": "traces/model_variants",
     "model_allocation": "infaas_v2",
     "job_scheduling": "infaas",
-    "batching": "kalman",
+    "batching": "infaas",
     "infaas_slack": 0.1,
     "infaas_downscale_slack": 0.7,
     "enable_failures": true,
@@ -13,5 +13,5 @@
     "solve_interval": 10,
     "short_run": false,
     "log_to_file": true,
-    "log_path": "bursty/infaas_proposed_failures-zipf_exponential_bursty.csv"
+    "log_path": "bursty/infaas_infaas_failures-zipf_exponential_bursty.csv"
 }

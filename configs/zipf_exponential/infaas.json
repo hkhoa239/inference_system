@@ -13,5 +13,5 @@
     "solve_interval": 10,
     "short_run": false,
     "log_to_file": true,
-    "log_path": "endtoend/infaas_aimd-medium-normal_load.csv"
+    "log_path": "endtoend/infaas_aimd_failures-zipf_exponential.csv"
 }

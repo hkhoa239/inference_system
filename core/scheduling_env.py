@@ -179,6 +179,12 @@ class SchedulingEnv(gym.Env):
     def trigger_infaas_v3_downscaling(self):
         self.simulator.trigger_infaas_v3_downscaling()
 
+    def trigger_pid_upscaling(self):
+        self.simulator.trigger_pid_upscaling()
+
+    def trigger_pid_downscaling(self):
+        self.simulator.trigger_pid_downscaling()
+
     
     def reset(self):
         observation = np.zeros((self.n_executors+1, self.features))

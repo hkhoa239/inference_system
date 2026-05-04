@@ -2,3 +2,5 @@
 *__pycache__*
 *gurobi.lic
 *.pdf
+report
+logs

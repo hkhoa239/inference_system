@@ -40,10 +40,10 @@ def getargs():
 
 def validate_config(config: dict, filename: str):
     model_allocation_algos = ['ilp', 'infaas', 'clipper', 'ilp', 'infaas_v2',
-                              'sommelier']
+                              'sommelier', 'infaas_pid']
     job_sched_algos = ['random', 'round_robin', 'eft_fifo', 'lft_fifo', 'infaas',
-                       'canary_routing']
-    batching_algorithms = ['disabled', 'accscale', 'aimd', 'infaas', 'nexus']
+                       'canary_routing', 'proposed']
+    batching_algorithms = ['disabled', 'accscale', 'aimd', 'infaas', 'nexus', 'kalman']
 
     if 'profiling_data' not in config:
         raise ConfigException(f'profiling_data not specified in config file: {filename}')
@@ -79,12 +79,12 @@ def validate_config(config: dict, filename: str):
                               f'config file: {filename}\nbeta value is needed if '
                               f'model allocation is one of the following: ilp, sommelier')
     
-    if model_allocation in ['ilp', 'sommelier', 'infaas_v2'] and 'solve_interval' not in config:
+    if model_allocation in ['ilp', 'sommelier', 'infaas_v2', 'infaas_pid'] and 'solve_interval' not in config:
         raise ConfigException(f'solve_interval not specified for model allocation in '
                               f'config file: {filename}\nsolve_interval value is needed if '
                               f'model allocation is one of the following: ilp, sommelier')
     
-    if not(model_allocation in ['ilp', 'sommelier', 'infaas_v2']) and 'solve_interval' in config:
+    if not(model_allocation in ['ilp', 'sommelier', 'infaas_v2', 'infaas_pid']) and 'solve_interval' in config:
         raise ConfigException(f'unexpected parameter solve_interval specificed in config: {filename}'
                               f'\solve_interval is only needed for ILP or Sommelier')
 
@@ -198,6 +198,8 @@ def main(args):
         print('Testing with INFaaS model assignment policy')
     elif model_assignment == 'infaas_v2':
         print('Testing with INFaaS model assignment policy (batching, cost=accuracy drop)')
+    elif model_assignment == 'infaas_pid':
+        print('Testing with PID model assignment policy (batching, cost=accuracy drop)')
     elif model_assignment == 'clipper':
         clipper = Clipper(simulator=env.simulator, solution_file=config['static_allocation'])
         print('Testing with Clipper model assignment policy')
@@ -323,6 +325,9 @@ def main(args):
                 elif model_assignment == 'infaas_v3':
                     env.trigger_infaas_v3_upscaling()
                     env.trigger_infaas_v3_downscaling()
+                elif model_assignment == 'infaas_pid':
+                    env.trigger_pid_upscaling()
+                    env.trigger_pid_downscaling()
                 else:
                     print(f'Invalid verison of INFaaS: {model_assignment}')
             
